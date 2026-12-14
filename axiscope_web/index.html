@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KTC Axiscope — Hevort</title>
+<style>
+  :root { --bg:#14161a; --panel:#1d2026; --line:#2c313a; --txt:#e6e8eb; --mut:#8a919c;
+          --acc:#3fb6ff; --ok:#3ecf8e; --warn:#ffb347; --err:#ff5d5d; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--txt); }
+  header { display:flex; align-items:center; gap:16px; padding:10px 16px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0; font-weight:600; }
+  header .pill { padding:2px 10px; border-radius:99px; background:var(--panel); color:var(--mut); font-size:12px; }
+  main { display:grid; grid-template-columns:minmax(0,1fr) 380px; gap:14px; padding:14px; }
+  @media (max-width:1000px){ main{ grid-template-columns:1fr; } }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); margin:0 0 10px; }
+  #view { position:relative; width:100%; aspect-ratio:16/9; overflow:hidden; background:#000; border-radius:8px; cursor:crosshair; }
+  #cam { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; transform-origin:50% 50%; user-select:none; -webkit-user-drag:none; }
+  #overlay { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
+  label.s { color:var(--mut); font-size:12px; min-width:70px; }
+  input[type=range]{ flex:1; }
+  button { background:#2a2f38; color:var(--txt); border:1px solid #3a404b; border-radius:7px; padding:7px 11px; cursor:pointer; font:inherit; }
+  button:hover { border-color:var(--acc); }
+  button.primary { background:var(--acc); color:#06121c; border-color:var(--acc); font-weight:600; }
+  button.on { background:#264a63; border-color:var(--acc); }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  .steps button { min-width:52px; }
+  .jog { display:grid; grid-template-columns:repeat(3,56px); grid-template-rows:repeat(3,44px); gap:6px; }
+  .jog button { padding:0; font-weight:600; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  td, th { padding:5px 6px; border-bottom:1px solid var(--line); text-align:right; }
+  th { color:var(--mut); font-weight:500; font-size:12px; }
+  td:first-child, th:first-child { text-align:left; }
+  .delta-pos { color:var(--warn); } .ok { color:var(--ok); } .err { color:var(--err); } .mut { color:var(--mut); }
+  #log { height:170px; overflow:auto; font:12px/1.35 ui-monospace,Consolas,monospace; background:#0e1014; border-radius:6px; padding:8px; white-space:pre-wrap; }
+  .tools { display:flex; gap:6px; }
+  .tools button { flex:1; font-size:16px; font-weight:700; }
+  .hint { color:var(--mut); font-size:12px; margin:4px 0 8px; }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:2px 10px; font-variant-numeric:tabular-nums; }
+  .kv span:nth-child(odd){ color:var(--mut); }
+  #calib-banner { display:none; position:absolute; left:10px; top:10px; right:10px; padding:8px 10px; background:rgba(20,22,26,.85); border:1px solid var(--warn); border-radius:8px; color:var(--warn); font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>KTC Axiscope</h1>
+  <span class="pill" id="st-conn">connexion…</span>
+  <span class="pill" id="st-tool">outil : ?</span>
+  <span class="pill" id="st-pos">X — Y — Z —</span>
+  <span class="pill" id="st-motors">moteurs : ?</span>
+</header>
+
+<main>
+  <section>
+    <div class="panel">
+      <div id="view">
+        <img id="cam" alt="caméra buse">
+        <svg id="overlay"></svg>
+        <div id="calib-banner"></div>
+      </div>
+      <div class="row">
+        <label class="s">Zoom</label><input type="range" id="zoom" min="1" max="6" step="0.1" value="1">
+        <label class="s">Contraste</label><input type="range" id="contrast" min="50" max="300" value="100">
+        <label class="s">Cercle</label><input type="range" id="ring" min="5" max="300" value="60">
+      </div>
+      <div class="row">
+        <button id="flipx">Miroir H</button>
+        <button id="flipy">Miroir V</button>
+        <button id="rot">Rotation 0°</button>
+        <select id="camsel"></select>
+        <span class="mut" style="margin-left:auto">Clic dans l'image = amener ce point au centre (après calibrage de l'échelle)</span>
+        <button id="calib-scale">Calibrer l'échelle</button>
+        <span id="scale-info" class="mut"></span>
+      </div>
+    </div>
+
+    <div class="panel" style="margin-top:14px">
+      <h2>Console</h2>
+      <div id="log"></div>
+      <div class="row"><input id="gc" style="flex:1;background:#0e1014;color:var(--txt);border:1px solid var(--line);border-radius:6px;padding:7px" placeholder="G-code…"><button id="gc-send">Envoyer</button></div>
+    </div>
+  </section>
+
+  <aside>
+    <div class="panel">
+      <h2>Déplacement</h2>
+      <div class="row steps" id="steps"></div>
+      <div class="row" style="gap:18px;align-items:flex-start">
+        <div class="jog">
+          <span></span><button data-j="Y" data-s="1">Y+</button><span></span>
+          <button data-j="X" data-s="-1">X−</button><span class="mut" style="display:flex;align-items:center;justify-content:center;font-size:11px">←↑→↓</span><button data-j="X" data-s="1">X+</button>
+          <span></span><button data-j="Y" data-s="-1">Y−</button><span></span>
+        </div>
+        <div class="jog" style="grid-template-columns:56px">
+          <button data-j="Z" data-s="1">Z+</button>
+          <span class="mut" style="display:flex;align-items:center;justify-content:center;font-size:11px">PgUp/Dn</span>
+          <button data-j="Z" data-s="-1">Z−</button>
+        </div>
+      </div>
+      <p class="hint">Déplacements relatifs en coordonnées machine. Les flèches du clavier marchent quand la souris est sur l'image.</p>
+    </div>
+
+    <div class="panel" style="margin-top:14px">
+      <h2>1 · XY à la caméra</h2>
+      <div class="row">
+        <button id="b-tocam" title="Monte à Z60, puis va en X/Y à la référence caméra enregistrée (outil actif, avec son offset XY)">À la caméra</button>
+      </div>
+      <div class="tools" id="tool-btns"></div>
+      <p class="hint">Bouton outil = prise de l'outil + placement au-dessus de la caméra (avec son offset actuel).</p>
+      <div class="row">
+        <button id="b-ref" class="primary">Référence T0</button>
+        <button id="b-capture">Capturer Tn</button>
+        <button id="b-savexy">Enregistrer XY</button>
+      </div>
+      <div class="kv" style="margin:8px 0"><span>Réf. caméra</span><span id="v-cam">—</span></div>
+      <table id="t-xy"><thead><tr><th>Outil</th><th>X actuel</th><th>Y actuel</th><th>X mesuré</th><th>Y mesuré</th></tr></thead><tbody></tbody></table>
+    </div>
+
+    <div class="panel" style="margin-top:14px">
+      <h2>2 · Z au sexball</h2>
+      <div class="row">
+        <button id="b-locate">Localiser la bille</button>
+        <button id="b-toball" title="Référence caméra + vecteur caméra→bille, Z=60">À la bille</button>
+      </div>
+      <div class="row">
+        <button id="b-calz" class="primary">Calibrer Z (tous)</button>
+        <button id="b-calz-dry">Mesurer sans enregistrer</button>
+      </div>
+      <div class="kv" style="margin:8px 0"><span>Bille</span><span id="v-ball">—</span><span>Caméra→bille</span><span id="v-vec">—</span></div>
+      <table id="t-z"><thead><tr><th>Outil</th><th>Z actuel</th><th>Déclench.</th><th>Z mesuré</th></tr></thead><tbody></tbody></table>
+    </div>
+  </aside>
+</main>
+
+<script>
+(() => {
+  const API = '';                        // même origine que Mainsail (nginx)
+  const $ = s => document.querySelector(s);
+  const st = { status:null, steps:[0.01,0.05,0.1,0.5,1,5], step:0.1, zoom:1, flipX:false, flipY:false, rot:0,
+               lastLog:0, calib:null };
+  const LS = k => 'ktc_axiscope_' + k;
+  const load = (k, d) => { try { const v = localStorage.getItem(LS(k)); return v ? JSON.parse(v) : d; } catch(e) { return d; } };
+  const save = (k, v) => { try { localStorage.setItem(LS(k), JSON.stringify(v)); } catch(e) {} };
+
+  Object.assign(st, load('view', {}));
+  st.scale = load('scale', null);        // {a,b,c,d,d_mm} : matrice pixels (image) par d_mm sur X / Y
+
+  // ------------------------------------------------------------------ API
+  async function gcode(script) {
+    logLine('> ' + script, 'mut');
+    const r = await fetch(API + '/printer/gcode/script', { method:'POST', headers:{'Content-Type':'application/json'},
+                                                           body: JSON.stringify({script}) });
+    if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error.message; } catch(e){}; logLine(m, 'err'); throw new Error(m); }
+    return r.json();
+  }
+  async function query() {
+    const r = await fetch(API + '/printer/objects/query?ktc_axiscope&toolhead=position,homed_axes&webhooks');
+    if (!r.ok) throw new Error(r.statusText);
+    return (await r.json()).result.status;
+  }
+
+  // ------------------------------------------------------------------ console
+  function logLine(t, cls) {
+    const el = $('#log'); const d = document.createElement('div');
+    if (cls) d.className = cls; d.textContent = t; el.appendChild(d); el.scrollTop = el.scrollHeight;
+  }
+  async function pollLog() {
+    try {
+      const r = await fetch(API + '/server/gcode_store?count=30'); const j = await r.json();
+      for (const e of j.result.gcode_store) {
+        if (e.time <= st.lastLog) continue; st.lastLog = e.time;
+        if (e.type === 'response') logLine(e.message, e.message.startsWith('!!') ? 'err' : '');
+      }
+    } catch(e) {}
+  }
+
+  // ------------------------------------------------------------------ caméras
+  async function loadCams() {
+    let cams = [];
+    try { const r = await fetch(API + '/server/webcams/list'); cams = (await r.json()).result.webcams || []; } catch(e) {}
+    const sel = $('#camsel'); sel.innerHTML = '';
+    const opts = cams.length ? cams.map(c => [c.name, c.stream_url]) : [];
+    if (!opts.find(o => o[1].includes('webcam2'))) opts.unshift(['nozzle (/webcam2/)', '/webcam2/?action=stream']);
+    for (const [n,u] of opts) { const o = document.createElement('option'); o.value = u; o.textContent = n; sel.appendChild(o); }
+    const saved = load('cam', null);
+    sel.value = saved && opts.find(o => o[1] === saved) ? saved : (opts.find(o => o[1].includes('webcam2')) || opts[0])[1];
+    setCam();
+  }
+  function setCam() { $('#cam').src = $('#camsel').value; save('cam', $('#camsel').value); }
+  $('#camsel').onchange = setCam;
+
+  // ------------------------------------------------------------------ vue (zoom / miroir / rotation)
+  function applyView() {
+    const sx = (st.flipX ? -1 : 1) * st.zoom, sy = (st.flipY ? -1 : 1) * st.zoom;
+    $('#cam').style.transform = `rotate(${st.rot}deg) scale(${sx},${sy})`;
+    $('#cam').style.filter = `contrast(${$('#contrast').value}%)`;
+    $('#flipx').classList.toggle('on', st.flipX); $('#flipy').classList.toggle('on', st.flipY);
+    $('#rot').textContent = `Rotation ${st.rot}°`; $('#zoom').value = st.zoom;
+    save('view', {zoom:st.zoom, flipX:st.flipX, flipY:st.flipY, rot:st.rot});
+    drawOverlay();
+  }
+  function drawOverlay() {
+    const v = $('#view'), w = v.clientWidth, h = v.clientHeight, cx = w/2, cy = h/2;
+    const r = +$('#ring').value, col = '#3fb6ff';
+    let s = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">`;
+    s += `<line x1="0" y1="${cy}" x2="${w}" y2="${cy}" stroke="${col}" stroke-width="1" opacity=".8"/>`;
+    s += `<line x1="${cx}" y1="0" x2="${cx}" y2="${h}" stroke="${col}" stroke-width="1" opacity=".8"/>`;
+    for (const k of [0.5, 1, 1.5]) s += `<circle cx="${cx}" cy="${cy}" r="${r*k}" fill="none" stroke="${col}" stroke-width="${k===1?1.5:1}" opacity="${k===1?.9:.45}"/>`;
+    s += `<circle cx="${cx}" cy="${cy}" r="2" fill="#ff5d5d"/>`;
+    if (st.calib && st.calib.marks) for (const m of st.calib.marks) s += `<circle cx="${m.dx}" cy="${m.dy}" r="5" fill="none" stroke="#ffb347" stroke-width="2"/>`;
+    s += '</svg>';
+    $('#overlay').outerHTML = s.replace('<svg ', '<svg id="overlay" ');
+  }
+  $('#zoom').oninput = e => { st.zoom = +e.target.value; applyView(); };
+  $('#contrast').oninput = applyView;
+  $('#ring').oninput = () => { save('ring', $('#ring').value); drawOverlay(); };
+  $('#flipx').onclick = () => { st.flipX = !st.flipX; applyView(); };
+  $('#flipy').onclick = () => { st.flipY = !st.flipY; applyView(); };
+  $('#rot').onclick = () => { st.rot = (st.rot + 90) % 360; applyView(); };
+  window.addEventListener('resize', drawOverlay);
+  $('#ring').value = load('ring', 60);
+
+  // Clic écran -> coordonnées pixel dans l'image native (indépendantes du zoom / miroir / rotation)
+  function toImage(ev) {
+    const v = $('#view').getBoundingClientRect(), img = $('#cam');
+    const nw = img.naturalWidth || 1280, nh = img.naturalHeight || 720;
+    let x = ev.clientX - v.left - v.width/2, y = ev.clientY - v.top - v.height/2;
+    const a = -st.rot * Math.PI/180; [x, y] = [x*Math.cos(a) - y*Math.sin(a), x*Math.sin(a) + y*Math.cos(a)];
+    x /= (st.flipX ? -1 : 1) * st.zoom; y /= (st.flipY ? -1 : 1) * st.zoom;
+    const fit = Math.min(v.width / nw, v.height / nh);       // object-fit: contain
+    return { x: x / fit, y: y / fit, dx: ev.clientX - v.left, dy: ev.clientY - v.top };   // relatif au centre image
+  }
+
+  // ------------------------------------------------------------------ jog
+  async function jog(axis, mm) {
+    const f = axis === 'Z' ? 600 : 3000;
+    await gcode(`SAVE_GCODE_STATE NAME=_axs_jog\nG91\nG0 ${axis}${mm.toFixed(4)} F${f}\nRESTORE_GCODE_STATE NAME=_axs_jog`);
+  }
+  async function jogXY(x, y) {
+    await gcode(`SAVE_GCODE_STATE NAME=_axs_jog\nG91\nG0 X${x.toFixed(4)} Y${y.toFixed(4)} F3000\nRESTORE_GCODE_STATE NAME=_axs_jog`);
+  }
+  for (const s of st.steps) {
+    const b = document.createElement('button'); b.textContent = s; b.onclick = () => { st.step = s; renderSteps(); };
+    $('#steps').appendChild(b);
+  }
+  function renderSteps() { [...$('#steps').children].forEach(b => b.classList.toggle('on', +b.textContent === st.step)); }
+  renderSteps();
+  document.querySelectorAll('[data-j]').forEach(b => b.onclick = () => jog(b.dataset.j, +b.dataset.s * st.step).catch(()=>{}));
+  let hover = false; $('#view').onmouseenter = () => hover = true; $('#view').onmouseleave = () => hover = false;
+  document.addEventListener('keydown', e => {
+    if (!hover || document.activeElement === $('#gc')) return;
+    const m = {ArrowLeft:['X',-1], ArrowRight:['X',1], ArrowUp:['Y',1], ArrowDown:['Y',-1], PageUp:['Z',1], PageDown:['Z',-1]}[e.key];
+    if (m) { e.preventDefault(); jog(m[0], m[1]*st.step).catch(()=>{}); }
+  });
+
+  // ------------------------------------------------------------------ échelle & clic-pour-centrer
+  // On mesure le déplacement image (pixels natifs) pour +d mm en X puis +d mm en Y :
+  // A = [[ax, bx],[ay, by]] (colonnes = vecteurs pixels de X et Y). Déplacement mm = d * A^-1 * Δpixels.
+  function scaleInfo() {
+    if (!st.scale) { $('#scale-info').textContent = 'échelle non calibrée'; return; }
+    const {a,b,c,d,d_mm} = st.scale;
+    const pxmm = Math.hypot(a, c) / d_mm;
+    $('#scale-info').textContent = `${pxmm.toFixed(0)} px/mm (zoom 1)`;
+  }
+  scaleInfo();
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const banner = t => { const b = $('#calib-banner'); b.style.display = t ? 'block' : 'none'; b.textContent = t || ''; };
+  function waitClick() { return new Promise(res => { st.calib.waiter = res; }); }
+
+  $('#calib-scale').onclick = async () => {
+    const d = 0.5;
+    st.calib = { marks: [] };
+    try {
+      banner('1/3 — Cliquez sur le centre de la buse.');
+      const p0 = await waitClick();
+      banner('Déplacement X +' + d + ' mm…'); await jog('X', d); await sleep(1200);
+      banner('2/3 — Cliquez à nouveau sur le centre de la buse.');
+      const p1 = await waitClick();
+      await jog('X', -d); await jog('Y', d); await sleep(1200);
+      banner('3/3 — Cliquez encore sur le centre de la buse.');
+      const p2 = await waitClick();
+      await jog('Y', -d);
+      st.scale = { a: p1.x - p0.x, c: p1.y - p0.y, b: p2.x - p0.x, d: p2.y - p0.y, d_mm: d };
+      const det = st.scale.a*st.scale.d - st.scale.b*st.scale.c;
+      if (Math.abs(det) < 1) throw new Error('mouvement invisible à l\'image : recommencer en zoomant');
+      save('scale', st.scale); scaleInfo(); logLine('Échelle calibrée.', 'ok');
+    } catch(e) { logLine('Calibrage échelle : ' + e.message, 'err'); }
+    st.calib = null; banner(''); drawOverlay();
+  };
+
+  $('#view').addEventListener('click', async ev => {
+    const p = toImage(ev);
+    if (st.calib) { st.calib.marks.push(p); drawOverlay(); if (st.calib.waiter) { const w = st.calib.waiter; st.calib.waiter = null; w(p); } return; }
+    if (!st.scale) { logLine('Calibrer l\'échelle d\'abord (bouton à droite sous l\'image).', 'err'); return; }
+    // On veut amener le point cliqué (p) au centre : la buse doit bouger de -p en pixels.
+    const {a,b,c,d,d_mm} = st.scale, det = a*d - b*c;
+    const px = -p.x, py = -p.y;
+    const mx = d_mm * ( d*px - b*py) / det, my = d_mm * (-c*px + a*py) / det;
+    if (Math.abs(mx) > 3 || Math.abs(my) > 3) { logLine(`Déplacement refusé (${mx.toFixed(2)}, ${my.toFixed(2)} mm > 3 mm).`, 'err'); return; }
+    jogXY(mx, my).catch(()=>{});
+  });
+
+  // ------------------------------------------------------------------ boutons calibrage
+  const run = (s) => () => gcode(s).catch(()=>{});
+  $('#b-ref').onclick = run('AXISCOPE_SET_REFERENCE');
+  $('#b-capture').onclick = run('AXISCOPE_CAPTURE');
+  $('#b-savexy').onclick = run('AXISCOPE_SAVE_XY');
+  $('#b-locate').onclick = run('AXISCOPE_LOCATE_BALL');
+  $('#b-toball').onclick = run('AXISCOPE_GOTO_BALL_FROM_CAMERA');
+  $('#b-tocam').onclick = run('AXISCOPE_GOTO_CAMERA');
+  $('#b-calz').onclick = () => { if (confirm('Lancer le calibrage Z de tous les outils sur le sexball ?')) gcode('AXISCOPE_CALIBRATE_Z').catch(()=>{}); };
+  $('#b-calz-dry').onclick = run('AXISCOPE_CALIBRATE_Z SAVE=0');
+  $('#gc-send').onclick = () => { const v = $('#gc').value.trim(); if (v) { gcode(v).catch(()=>{}); $('#gc').value=''; } };
+  $('#gc').addEventListener('keydown', e => { if (e.key === 'Enter') $('#gc-send').click(); });
+
+  // ------------------------------------------------------------------ rendu état
+  const f3 = v => (v === null || v === undefined) ? '—' : (+v).toFixed(3);
+  const deltaCls = (n, o) => Math.abs(n - o) >= 0.02 ? 'delta-pos' : 'ok';
+  function render(s) {
+    const ax = s.ktc_axiscope, th = s.toolhead;
+    if (!ax) { $('#st-conn').textContent = '[ktc_axiscope] absent'; $('#st-conn').className = 'pill err'; return; }
+    $('#st-conn').textContent = s.webhooks.state; $('#st-conn').className = 'pill ' + (s.webhooks.state === 'ready' ? 'ok' : 'err');
+    $('#st-tool').textContent = 'outil : ' + (ax.active_tool === null ? 'aucun' : 'T' + ax.active_tool);
+    const off = ax.motors_off || [];
+    $('#st-motors').textContent = off.length ? 'moteurs OFF — G28 manuel requis' : 'moteurs ON (' + (th.homed_axes || 'non référencé') + ')';
+    $('#st-motors').className = 'pill ' + (off.length ? 'err' : 'ok');
+    const p = th.position; $('#st-pos').textContent = `X ${f3(p[0])}  Y ${f3(p[1])}  Z ${f3(p[2])}  (machine)`;
+    $('#v-cam').textContent = ax.camera ? ax.camera.map(f3).join(' / ') : 'non définie';
+    $('#v-ball').textContent = ax.ball ? ax.ball.map(f3).join(' / ') : 'non définie';
+    $('#v-vec').textContent = ax.ball_vector ? ax.ball_vector.map(f3).join(' / ') + `  (Z ${f3(ax.ball_approach_z)})` : 'non défini';
+    $('#b-toball').disabled = !(ax.camera && ax.ball_vector) || ax.active_tool === null;
+    $('#b-tocam').disabled = !ax.camera || ax.active_tool === null;
+    const tb = $('#tool-btns');
+    if (tb.children.length !== ax.tools.length) {
+      tb.innerHTML = '';
+      for (const t of ax.tools) { const b = document.createElement('button'); b.textContent = 'T' + t; b.dataset.t = t;
+        b.onclick = () => gcode('AXISCOPE_GOTO_CAMERA TOOL=' + t).catch(()=>{}); tb.appendChild(b); }
+    }
+    [...tb.children].forEach(b => b.classList.toggle('on', String(ax.active_tool) === b.dataset.t));
+    const isRef = String(ax.active_tool) === String(ax.reference_tool);
+    $('#b-ref').disabled = !isRef; $('#b-capture').disabled = isRef || ax.active_tool === null || !ax.camera;
+    $('#b-savexy').disabled = !Object.keys(ax.xy_results).length;
+    let h = '';
+    for (const t of ax.tools) {
+      const o = ax.tool_offsets[t] || [0,0,0], r = ax.xy_results[t];
+      h += `<tr><td>T${t}${String(t) === String(ax.reference_tool) ? ' <span class="mut">réf</span>' : ''}</td><td>${f3(o[0])}</td><td>${f3(o[1])}</td>` +
+           (r ? `<td class="${deltaCls(r[0],o[0])}">${f3(r[0])}</td><td class="${deltaCls(r[1],o[1])}">${f3(r[1])}</td>` : '<td class="mut">—</td><td class="mut">—</td>') + '</tr>';
+    }
+    $('#t-xy tbody').innerHTML = h;
+    h = '';
+    for (const t of ax.tools) {
+      const o = ax.tool_offsets[t] || [0,0,0], r = ax.z_results[t];
+      h += `<tr><td>T${t}</td><td>${f3(o[2])}</td><td>${r ? f3(r.trigger) : '—'}</td>` +
+           (r && r.offset !== null ? `<td class="${deltaCls(r.offset,o[2])}">${f3(r.offset)}</td>` : '<td class="mut">—</td>') + '</tr>';
+    }
+    $('#t-z tbody').innerHTML = h;
+  }
+  async function poll() {
+    try { render(await query()); } catch(e) { $('#st-conn').textContent = 'hors ligne'; $('#st-conn').className = 'pill err'; }
+    pollLog();
+  }
+
+  loadCams(); applyView(); poll(); setInterval(poll, 700);
+  fetch(API + '/server/gcode_store?count=1').then(r => r.json()).then(j => { const g = j.result.gcode_store; if (g.length) st.lastLog = g[g.length-1].time; }).catch(()=>{});
+})();
+</script>
+</body>
+</html>
