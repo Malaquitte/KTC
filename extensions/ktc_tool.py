@@ -93,7 +93,17 @@ class KtcTool(KtcBaseToolClass, KtcConstantsClass):
         self.log.trace("KTC Tool " + str(self.number) + " Selected.")
         self.run_with_profile(self.select, final_selected=True)
 
+    def _precheck_toolchange(self):
+        # Contrôle préalable (référencement XY, état KTC) AVANT de modifier les états :
+        # renvoie une erreur G-code normale au lieu d'une exception Python, qui mettait
+        # Klipper en SHUTDOWN (ex. T0 lancé sans G28). KTC reste dans son état normal.
+        try:
+            self._ktc.confirm_ready_for_toolchange(self)
+        except ValueError as e:
+            raise self.printer.command_error("KTC : %s" % (e,))
+
     def select(self, final_selected=False):
+        self._precheck_toolchange()
         self.state = self.StateType.SELECTING
         try:
             self.log.always("KTC Tool %s Selecting." % self.name)
@@ -212,6 +222,7 @@ class KtcTool(KtcBaseToolClass, KtcConstantsClass):
             self.log.track_tool_selecting_end(self)
 
     def deselect(self):    # pylint: disable=arguments-differ
+        self._precheck_toolchange()
         self.state = self.StateType.DESELECTING
         try:
             # Check if homed

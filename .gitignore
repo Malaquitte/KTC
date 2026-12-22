@@ -163,3 +163,7 @@ cython_debug/
 #.idea/
 
 Printer Config/
+
+# Sauvegardes locales (Pi)
+*.bak-*
+*.orig

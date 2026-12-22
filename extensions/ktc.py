@@ -1005,7 +1005,7 @@ class Ktc(KtcBaseClass, KtcConstantsClass):
             raise ValueError("Tool is in error state")
         if not _printer_is_homed_for_toolchange(tool.requires_axis_homed):
             raise ValueError(
-                "Printer is not homed for toolchange"
+                "Printer is not homed for toolchange. "
                 + "Required axis %s not homed for ktc_tool %s."
                 % (tool.requires_axis_homed, tool.name)
             )

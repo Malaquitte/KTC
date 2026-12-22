@@ -72,13 +72,20 @@ class KtcAxiscope:
         self.z_results = {}          # {"1": {"trigger": z, "offset": dz}}
         self.ktc = None
         self.tools_calibrate = None
+        # « Session » de référencement : chaque G28 peut décaler la tête de ~0,3 mm (répétabilité
+        # des fins de course). Les références T0 (caméra XY, déclenchement Z) ne valent donc que
+        # pour le référencement pendant lequel elles ont été prises.
+        self.home_gen = 0
+        self.cam_gen = -1            # home_gen au moment de AXISCOPE_SET_REFERENCE
+        self.zref_gen = -1           # home_gen au moment de la mesure Z de T0
 
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
+        self.printer.register_event_handler("homing:home_rails_end", self._handle_home)
 
         for name in ('AXISCOPE_GOTO_CAMERA', 'AXISCOPE_SET_REFERENCE',
                      'AXISCOPE_CAPTURE', 'AXISCOPE_SAVE_XY', 'AXISCOPE_CLEAR',
                      'AXISCOPE_GOTO_BALL', 'AXISCOPE_GOTO_BALL_FROM_CAMERA', 'AXISCOPE_LOCATE_BALL', 'AXISCOPE_SET_BALL',
-                     'AXISCOPE_PROBE_Z', 'AXISCOPE_CALIBRATE_Z',
+                     'AXISCOPE_PROBE_Z', 'AXISCOPE_SAVE_Z', 'AXISCOPE_CALIBRATE_Z',
                      'AXISCOPE_STATUS'):
             func = getattr(self, 'cmd_' + name)
             self.gcode.register_command(name, func,
@@ -105,6 +112,15 @@ class KtcAxiscope:
             self.ball_ref = [float(v) for v in ball]
         elif None not in (self.ball_x, self.ball_y, self.ball_z):
             self.ball_ref = [self.ball_x, self.ball_y, self.ball_z]
+
+    def _handle_home(self, homing_state, rails):
+        self.home_gen += 1
+
+    def _cam_session_ok(self):
+        return self.cam_ref is not None and self.cam_gen == self.home_gen
+
+    def _zref_session_ok(self):
+        return str(self.reference_tool) in self.z_results and self.zref_gen == self.home_gen
 
     def _toolhead(self):
         return self.printer.lookup_object('toolhead')
@@ -258,6 +274,7 @@ class KtcAxiscope:
         self._toolhead().wait_moves()
         pos = self._toolhead().get_position()
         self.cam_ref = [pos[0], pos[1], pos[2]]
+        self.cam_gen = self.home_gen
         self.xy_results = {}
         self._save_var(VAR_CAM, self.cam_ref)
         gcmd.respond_info("AXISCOPE : référence caméra = X%.3f Y%.3f Z%.3f (machine)."
@@ -270,6 +287,10 @@ class KtcAxiscope:
         self._require_homed(gcmd)
         if self.cam_ref is None:
             raise gcmd.error("AXISCOPE : pas de référence, lancer AXISCOPE_SET_REFERENCE avec T0.")
+        if not self._cam_session_ok():
+            raise gcmd.error("AXISCOPE : la référence caméra T%d date d'avant le dernier G28 : "
+                             "la reprendre (centrer T%d puis AXISCOPE_SET_REFERENCE)."
+                             % (self.reference_tool, self.reference_tool))
         n = self._active_tool_number()
         if n is None or n == self.reference_tool:
             raise gcmd.error("AXISCOPE : prendre un outil autre que T%d." % self.reference_tool)
@@ -402,7 +423,12 @@ class KtcAxiscope:
             raise gcmd.error("AXISCOPE : position de la bille inconnue (AXISCOPE_LOCATE_BALL ou "
                              "ball_x/y/z).")
         self._select_tool(n, gcmd)
-        tx, ty = self._offset_target(n, self.ball_ref, gcmd)
+        if self.cam_ref is not None and self.ball_vec is not None:
+            # bille = référence caméra + vecteur (suit la référence reprise à ce référencement)
+            base = [self.cam_ref[0] + self.ball_vec[0], self.cam_ref[1] + self.ball_vec[1]]
+        else:
+            base = self.ball_ref
+        tx, ty = self._offset_target(n, base, gcmd)
         # Départ au-dessus du sommet, en laissant la marge d'un outil plus long que prévu.
         start_z = self.ball_ref[2] + self.probe_start_lift + self.max_z_offset
         self._move_machine(tx, ty, start_z)
@@ -432,12 +458,13 @@ class KtcAxiscope:
         ref_key = str(self.reference_tool)
         if n == self.reference_tool:
             self.z_results = {ref_key: {'trigger': trig, 'offset': 0.}}
+            self.zref_gen = self.home_gen
             gcmd.respond_info("AXISCOPE : T%d (référence) déclenche à Z%.4f" % (n, trig))
             return None
-        if ref_key not in self.z_results:
+        if not self._zref_session_ok():
             self.z_results[key] = {'trigger': trig, 'offset': None}
-            gcmd.respond_info("AXISCOPE : T%d déclenche à Z%.4f — mesurer T%d pour obtenir l'offset."
-                              % (n, trig, self.reference_tool))
+            gcmd.respond_info("AXISCOPE : T%d déclenche à Z%.4f — mesurer T%d (depuis le dernier G28) "
+                              "pour obtenir l'offset." % (n, trig, self.reference_tool))
             return None
         ref_off = self._raw_offset(self.reference_tool, gcmd)
         dz = trig - self.z_results[ref_key]['trigger'] + ref_off[2]
@@ -446,6 +473,24 @@ class KtcAxiscope:
         gcmd.respond_info("AXISCOPE : T%d déclenche à Z%.4f → offset Z %.4f (actuel %.4f, delta %+.4f)"
                           % (n, trig, dz, old, dz - old))
         return dz
+
+    cmd_AXISCOPE_SAVE_Z_help = "Enregistre dans KTC l'offset Z mesuré de l'outil TOOL=n."
+
+    def cmd_AXISCOPE_SAVE_Z(self, gcmd):
+        n = gcmd.get_int('TOOL')
+        r = self.z_results.get(str(n))
+        if n == self.reference_tool or not r or r.get('offset') is None:
+            raise gcmd.error("AXISCOPE : pas d'offset Z mesuré pour T%d (mesurer T%d puis T%d)."
+                             % (n, self.reference_tool, n))
+        dz = r['offset']
+        if abs(dz) > self.max_z_offset:
+            raise gcmd.error("AXISCOPE : offset Z T%d = %.3f hors limite (max_z_offset=%.1f)."
+                             % (n, dz, self.max_z_offset))
+        self.gcode.run_script_from_command("KTC_TOOL_OFFSET_SAVE T=%d Z=%.4f" % (n, dz))
+        if self._active_tool_number() == n:
+            st = self.ktc.get_status()['global_offset']
+            self.gcode.run_script_from_command("SET_GCODE_OFFSET Z=%.4f MOVE=0" % (dz + st[2]))
+        gcmd.respond_info("AXISCOPE : T%d offset Z enregistré : %.4f" % (n, dz))
 
     cmd_AXISCOPE_CALIBRATE_Z_help = ("Calibre les offsets Z au sexball : T0 puis chaque outil "
                                      "(TOOLS=1,2,3 ; SAVE=1 par défaut).")
@@ -503,6 +548,7 @@ class KtcAxiscope:
             'xy_results': self.xy_results,
             'z_results': self.z_results,
             'tool_offsets': offsets,
+            'session': {'camera': self._cam_session_ok(), 'z': self._zref_session_ok()},
             'tools': [str(n) for n in self._tool_numbers()] if self.ktc else [],
             'active_tool': self._active_tool_number() if self.ktc else None,
         }

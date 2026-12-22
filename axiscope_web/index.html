@@ -72,7 +72,7 @@
         <button id="rot">Rotation 0°</button>
         <select id="camsel"></select>
         <span class="mut" style="margin-left:auto">Clic dans l'image = amener ce point au centre (après calibrage de l'échelle)</span>
-        <button id="calib-scale">Calibrer l'échelle</button>
+        <button id="calib-scale" title="Automatique : petits déplacements (≤ 0,5 mm) de l'outil au-dessus de la caméra + détection">Calibrer l'échelle</button>
         <span id="scale-info" class="mut"></span>
       </div>
     </div>
@@ -104,12 +104,27 @@
     </div>
 
     <div class="panel" style="margin-top:14px">
+      <h2>Détection de la buse</h2>
+      <div class="row">
+        <button id="b-detect" title="Va à la caméra si besoin, trouve la buse et l'amène au centre de la mire. N'enregistre rien. Re-clic = arrêter.">Détecter</button>
+        <a id="det-debug" class="mut" href="#" target="_blank" style="margin-left:auto">image annotée</a>
+      </div>
+      <div class="kv" style="margin:6px 0">
+        <span>Service</span><span id="det-svc">—</span>
+        <span>Écart (px)</span><span id="det-px">—</span>
+        <span>Correction (mm)</span><span id="det-mm">—</span>
+        <span>Qualité</span><span id="det-q">—</span>
+      </div>
+      <p class="hint">Un clic : la tête va à la caméra si besoin, la buse est trouvée puis centrée sur la mire. Rien n'est enregistré : ensuite « Référence T0 » ou « Capturer Tn ». Pendant le centrage, re-cliquer = arrêter.</p>
+    </div>
+
+    <div class="panel" style="margin-top:14px">
       <h2>1 · XY à la caméra</h2>
       <div class="row">
         <button id="b-tocam" title="Monte à Z60, puis va en X/Y à la référence caméra enregistrée (outil actif, avec son offset XY)">À la caméra</button>
       </div>
       <div class="tools" id="tool-btns"></div>
-      <p class="hint">Bouton outil = prise de l'outil + placement au-dessus de la caméra (avec son offset actuel).</p>
+      <p class="hint"><b>Bouton outil = calibrage complet de cet outil</b> : centrage caméra (XY) puis mesure au sexball (Z), comparés à T0. T0 est remesuré automatiquement s'il ne l'a pas été depuis le dernier G28. Les offsets sont proposés, puis enregistrés seulement si vous validez. Bouton T0 = remesurer la référence.</p>
       <div class="row">
         <button id="b-ref" class="primary">Référence T0</button>
         <button id="b-capture">Capturer Tn</button>
@@ -157,7 +172,7 @@
     return r.json();
   }
   async function query() {
-    const r = await fetch(API + '/printer/objects/query?ktc_axiscope&toolhead=position,homed_axes&webhooks');
+    const r = await fetch(API + '/printer/objects/query?ktc_axiscope&toolhead=position,homed_axes&webhooks&save_variables');
     if (!r.ok) throw new Error(r.statusText);
     return (await r.json()).result.status;
   }
@@ -210,7 +225,13 @@
     s += `<line x1="${cx}" y1="0" x2="${cx}" y2="${h}" stroke="${col}" stroke-width="1" opacity=".8"/>`;
     for (const k of [0.5, 1, 1.5]) s += `<circle cx="${cx}" cy="${cy}" r="${r*k}" fill="none" stroke="${col}" stroke-width="${k===1?1.5:1}" opacity="${k===1?.9:.45}"/>`;
     s += `<circle cx="${cx}" cy="${cy}" r="2" fill="#ff5d5d"/>`;
-    if (st.calib && st.calib.marks) for (const m of st.calib.marks) s += `<circle cx="${m.dx}" cy="${m.dy}" r="5" fill="none" stroke="#ffb347" stroke-width="2"/>`;
+    if (st.det && st.det.x !== undefined) {
+      const col = st.det.ok ? '#3ecf8e' : '#ff5d5d';
+      const f = imageToScreen(st.det.face_x, st.det.face_y, st.det), o = imageToScreen(st.det.x, st.det.y, st.det);
+      s += `<circle cx="${f.sx}" cy="${f.sy}" r="${st.det.d / 2 * f.k}" fill="none" stroke="${col}" stroke-width="1.5"/>`;
+      s += `<line x1="${o.sx - 8}" y1="${o.sy}" x2="${o.sx + 8}" y2="${o.sy}" stroke="${col}" stroke-width="2"/>`;
+      s += `<line x1="${o.sx}" y1="${o.sy - 8}" x2="${o.sx}" y2="${o.sy + 8}" stroke="${col}" stroke-width="2"/>`;
+    }
     s += '</svg>';
     $('#overlay').outerHTML = s.replace('<svg ', '<svg id="overlay" ');
   }
@@ -233,6 +254,68 @@
     const fit = Math.min(v.width / nw, v.height / nh);       // object-fit: contain
     return { x: x / fit, y: y / fit, dx: ev.clientX - v.left, dy: ev.clientY - v.top };   // relatif au centre image
   }
+
+  // Pixel natif de l'image -> position dans la vue (prend en compte zoom / miroir / rotation)
+  function imageToScreen(xn, yn, det) {
+    const v = $('#view'), img = $('#cam');
+    const nw = det.width || img.naturalWidth || 1280, nh = det.height || img.naturalHeight || 720;
+    const fit = Math.min(v.clientWidth / nw, v.clientHeight / nh);
+    let x = (xn - nw / 2) * fit, y = (yn - nh / 2) * fit;
+    x *= (st.flipX ? -1 : 1) * st.zoom; y *= (st.flipY ? -1 : 1) * st.zoom;
+    const a = st.rot * Math.PI / 180; [x, y] = [x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a)];
+    return { sx: x + v.clientWidth / 2, sy: y + v.clientHeight / 2, k: fit * st.zoom };
+  }
+
+  // ------------------------------------------------------------------ détection (service axiscope_detect, lecture seule)
+  const DET = `${location.protocol}//${location.hostname}:8091`;
+  $('#det-debug').href = DET + '/debug.jpg';
+  let detBusy = false;
+  async function detect(frames) {
+    if (detBusy) return; detBusy = true;
+    try {
+      const r = await (await fetch(`${DET}/detect?frames=${frames}`, { cache: 'no-store' })).json();
+      st.det = r;
+      $('#det-svc').textContent = 'en ligne'; $('#det-svc').className = 'ok';
+      if (r.blocked) {
+        // Moteurs coupés / non référencé : aucune détection, l'utilisateur doit faire le G28 lui-même
+        $('#det-px').textContent = '—'; $('#det-mm').textContent = '—';
+        $('#det-q').textContent = r.reason; $('#det-q').className = 'err';
+        if (st.lastBlock !== r.reason) { logLine(r.reason, 'err'); st.lastBlock = r.reason; }
+      } else if (r.x === undefined) {
+        $('#det-px').textContent = '—'; $('#det-mm').textContent = '—';
+        $('#det-q').textContent = r.reason || 'non détectée'; $('#det-q').className = 'err';
+      } else {
+        $('#det-px').textContent = `X ${r.dx.toFixed(2)}  Y ${r.dy.toFixed(2)}`;
+        if (st.scale) {
+          const { a, b, c, d, d_mm } = st.scale, det = a * d - b * c, px = -r.dx, py = -r.dy;
+          const mx = d_mm * (d * px - b * py) / det, my = d_mm * (-c * px + a * py) / det;
+          $('#det-mm').textContent = `X ${mx >= 0 ? '+' : ''}${mx.toFixed(3)}  Y ${my >= 0 ? '+' : ''}${my.toFixed(3)}  (non appliquée)`;
+        } else $('#det-mm').textContent = 'échelle non calibrée';
+        $('#det-q').textContent = (r.ok ? 'OK' : 'rejetée : ' + r.reason) +
+          ` — ${r.frames_ok}/${r.frames} img, dispersion ${r.spread.toFixed(2)} px, face/orifice ${r.hole_offset.toFixed(2)} px, Ø ${r.d.toFixed(0)} px`;
+        $('#det-q').className = r.ok ? 'ok' : 'err';
+        st.lastBlock = null;
+      }
+    } catch (e) {
+      st.det = null; $('#det-svc').textContent = 'hors ligne (port 8091)'; $('#det-svc').className = 'err';
+    }
+    detBusy = false; drawOverlay();
+  }
+  // La tête est-elle au-dessus de la caméra (référence + offsets de l'outil actif) ?
+  // Tolérance large (3 mm XY, 1 mm Z) pour ne pas défaire un centrage fait à la main.
+  function cameraCheck(s) {
+    const ax = s && s.ktc_axiscope, th = s && s.toolhead;
+    if (!ax || !th) return { ok: false, why: "état de l'imprimante inconnu" };
+    if (ax.motors_off && ax.motors_off.length) return { ok: false, motors: true, why: 'Moteurs désactivés : faites un G28 vous-même avant toute détection.' };
+    if (!ax.camera) return { ok: false, why: 'référence caméra non définie' };
+    if (ax.active_tool === null) return { ok: false, why: 'aucun outil sur la tête' };
+    const o = ax.tool_offsets[String(ax.active_tool)] || [0, 0, 0], r = ax.tool_offsets[String(ax.reference_tool)] || [0, 0, 0];
+    const tx = ax.camera[0] + o[0] - r[0], ty = ax.camera[1] + o[1] - r[1], tz = ax.camera[2] + o[2] - r[2];
+    const p = th.position, dxy = Math.hypot(p[0] - tx, p[1] - ty), dz = Math.abs(p[2] - tz);
+    const homed = (th.homed_axes || '').length === 3;
+    return { ok: homed && dxy <= 3 && dz <= 1, at: dxy <= 3 && dz <= 1, homed, dxy, dz };
+  }
+  let detFlow = false;   // conservé pour compatibilité (plus de suivi continu)
 
   // ------------------------------------------------------------------ jog
   async function jog(axis, mm) {
@@ -263,37 +346,248 @@
     if (!st.scale) { $('#scale-info').textContent = 'échelle non calibrée'; return; }
     const {a,b,c,d,d_mm} = st.scale;
     const pxmm = Math.hypot(a, c) / d_mm;
-    $('#scale-info').textContent = `${pxmm.toFixed(0)} px/mm (zoom 1)`;
+    $('#scale-info').textContent = `${pxmm.toFixed(1)} px/mm`;
   }
   scaleInfo();
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const banner = t => { const b = $('#calib-banner'); b.style.display = t ? 'block' : 'none'; b.textContent = t || ''; };
-  function waitClick() { return new Promise(res => { st.calib.waiter = res; }); }
 
+  // Calibrage AUTOMATIQUE de l'échelle pixels <-> mm (étape 2).
+  // T0 (ou l'outil actif) au-dessus de la caméra ; petits déplacements RELATIFS en X/Y uniquement
+  // (pas de Z, pas de changement d'outil), détection à chaque point, retour au point de départ.
+  // Modèle : pixel = A · mm + p0  (A 2x2 = échelle + rotation/miroir de la caméra), moindres carrés.
+  // Jeu mécanique mesuré le 22/12 : ~0,04 mm en X, ~0,025 mm en Y à l'inversion de sens.
+  // => chaque point est TOUJOURS abordé du même côté, via un point d'approche en retrait de
+  //    CAL_APPROACH sur X et Y (jeu neutralisé). Écart max au départ : 0,4 mm par axe.
+  const CAL_D = 0.3, CAL_APPROACH = 0.1;
+  const CAL_PTS = [[0,0],[-1,-1],[0,-1],[1,-1],[-1,0],[1,0],[-1,1],[0,1],[1,1],[0,0]];
+  async function moveRel(dx, dy) {
+    await gcode(`SAVE_GCODE_STATE NAME=_axs_cal\nG91\nG0 X${dx.toFixed(4)} Y${dy.toFixed(4)} F600\nG90\nM400\nRESTORE_GCODE_STATE NAME=_axs_cal`);
+  }
+  async function detectRaw(frames) {
+    return await (await fetch(`${DET}/detect?frames=${frames}`, { cache: 'no-store' })).json();
+  }
+  function solve3(rows, vals) {        // moindres carrés pour v = k0*x + k1*y + k2
+    const M = [[0,0,0],[0,0,0],[0,0,0]], V = [0,0,0];
+    rows.forEach((r, i) => { const q = [r[0], r[1], 1]; for (let a = 0; a < 3; a++) { V[a] += q[a] * vals[i]; for (let b = 0; b < 3; b++) M[a][b] += q[a] * q[b]; } });
+    const det3 = m => m[0][0]*(m[1][1]*m[2][2]-m[1][2]*m[2][1]) - m[0][1]*(m[1][0]*m[2][2]-m[1][2]*m[2][0]) + m[0][2]*(m[1][0]*m[2][1]-m[1][1]*m[2][0]);
+    const D = det3(M); if (Math.abs(D) < 1e-12) throw new Error('système dégénéré');
+    return [0,1,2].map(k => det3(M.map((row, i) => row.map((v, j) => j === k ? V[i] : v))) / D);
+  }
+  let calBusy = false;
   $('#calib-scale').onclick = async () => {
-    const d = 0.5;
-    st.calib = { marks: [] };
+    if (calBusy || detFlow || ctrBusy || toolBusy) return; calBusy = true;
+    let moved = [0, 0];
     try {
-      banner('1/3 — Cliquez sur le centre de la buse.');
-      const p0 = await waitClick();
-      banner('Déplacement X +' + d + ' mm…'); await jog('X', d); await sleep(1200);
-      banner('2/3 — Cliquez à nouveau sur le centre de la buse.');
-      const p1 = await waitClick();
-      await jog('X', -d); await jog('Y', d); await sleep(1200);
-      banner('3/3 — Cliquez encore sur le centre de la buse.');
-      const p2 = await waitClick();
-      await jog('Y', -d);
-      st.scale = { a: p1.x - p0.x, c: p1.y - p0.y, b: p2.x - p0.x, d: p2.y - p0.y, d_mm: d };
-      const det = st.scale.a*st.scale.d - st.scale.b*st.scale.c;
-      if (Math.abs(det) < 1) throw new Error('mouvement invisible à l\'image : recommencer en zoomant');
-      save('scale', st.scale); scaleInfo(); logLine('Échelle calibrée.', 'ok');
-    } catch(e) { logLine('Calibrage échelle : ' + e.message, 'err'); }
-    st.calib = null; banner(''); drawOverlay();
+      let s = await query(); st.status = s; let c = cameraCheck(s);
+      if (c.motors || c.why) { logLine(c.why, 'err'); banner(''); return; }
+      if (!c.ok) { banner('Déplacement vers la caméra…'); await gcode('AXISCOPE_GOTO_CAMERA'); s = await query(); st.status = s; c = cameraCheck(s); if (!c.ok) throw new Error(c.why || "tête pas arrivée à la caméra"); }
+      const mm = [], px = [];
+      for (let i = 0; i < CAL_PTS.length; i++) {
+        const tx = CAL_PTS[i][0] * CAL_D, ty = CAL_PTS[i][1] * CAL_D;
+        banner(`Calibrage de l'échelle : point ${i + 1}/${CAL_PTS.length} (X ${tx >= 0 ? '+' : ''}${tx.toFixed(2)}, Y ${ty >= 0 ? '+' : ''}${ty.toFixed(2)} mm, approche anti-jeu)`);
+        // approche anti-jeu : (tx - a, ty - a) puis (tx, ty), toujours dans le sens +X +Y
+        await moveRel(tx - CAL_APPROACH - moved[0], ty - CAL_APPROACH - moved[1]);
+        await moveRel(CAL_APPROACH, CAL_APPROACH); moved = [tx, ty];
+        await sleep(500);
+        const r = await detectRaw(6);
+        if (r.blocked) throw new Error(r.reason);
+        if (!r.ok) throw new Error('détection rejetée au point ' + (i + 1) + ' : ' + (r.reason || ''));
+        st.det = r; drawOverlay();
+        mm.push([tx, ty]); px.push([r.x, r.y]);
+        gcode(`RESPOND MSG="AXISCOPE_ECHELLE point ${i + 1} mm=${tx.toFixed(3)},${ty.toFixed(3)} px=${r.x.toFixed(3)},${r.y.toFixed(3)}"`).catch(() => {});
+      }
+      const kx = solve3(mm, px.map(p => p[0])), ky = solve3(mm, px.map(p => p[1]));
+      // A = [[ax, bx], [ay, by]] : pixels par mm ; colonne 1 = effet de +1 mm en X, colonne 2 = +1 mm en Y
+      const ax = kx[0], bx = kx[1], ay = ky[0], by = ky[1];
+      const res = mm.map((m, i) => Math.hypot(ax*m[0] + bx*m[1] + kx[2] - px[i][0], ay*m[0] + by*m[1] + ky[2] - px[i][1]));
+      const rms = Math.sqrt(res.reduce((a, v) => a + v*v, 0) / res.length);
+      const pxmmX = Math.hypot(ax, ay), pxmmY = Math.hypot(bx, by);
+      const drift = Math.hypot(px[px.length-1][0] - px[0][0], px[px.length-1][1] - px[0][1]);
+      const angle = Math.atan2(ay, ax) * 180 / Math.PI, ortho = Math.abs(ax*bx + ay*by) / (pxmmX * pxmmY);
+      const summary = `Échelle : X ${pxmmX.toFixed(1)} px/mm, Y ${pxmmY.toFixed(1)} px/mm, rotation ${angle.toFixed(1)}°, orthogonalité ${(ortho*100).toFixed(1)} %, résidu ${rms.toFixed(2)} px, retour au départ ${drift.toFixed(2)} px`;
+      logLine(summary, 'mut');
+      await gcode(`RESPOND MSG="AXISCOPE_ECHELLE ${summary.replace(/"/g, "'")}"`).catch(() => {});
+      if (rms > 0.8 || drift > 1.5 || Math.abs(pxmmX / pxmmY - 1) > 0.1 || ortho > 0.1)
+        throw new Error('mesures incohérentes (résidu, retour ou forme de la matrice hors tolérance) : échelle NON enregistrée');
+      st.scale = { a: ax, b: bx, c: ay, d: by, d_mm: 1 };
+      await gcode(`SAVE_VARIABLE VARIABLE=axiscope_px_per_mm VALUE="[${[ax, bx, ay, by].map(v => v.toFixed(5)).join(',')}]"`);
+      save('scale', st.scale); scaleInfo(); logLine('Échelle calibrée et enregistrée sur l\'imprimante.', 'ok');
+    } catch (e) {
+      logLine('Calibrage échelle : ' + e.message, 'err');
+    } finally {
+      // Retour au point de départ quoi qu'il arrive
+      try { if (moved[0] || moved[1]) await moveRel(-moved[0], -moved[1]); } catch (e) { logLine('Retour au point de départ impossible : ' + e.message, 'err'); }
+      banner(''); calBusy = false; drawOverlay();
+    }
   };
+
+  // ------------------------------------------------------------------ centrage automatique (étape 3)
+  // Boucle fermée : mesure -> correction en mm (échelle calibrée) -> déplacement anti-jeu -> mesure...
+  // Toutes les approches finissent dans le sens +X +Y (même côté que le calibrage de l'échelle) pour
+  // que le jeu mécanique (~0,04 mm) soit identique pour tous les outils.
+  // stable_px / stable_ms : après un mouvement (surtout juste après une prise d'outil) la buse peut
+  // osciller quelques secondes ; une mesure n'est retenue que si deux mesures consécutives concordent.
+  const CTR = { tol_px: 0.5, max_step: 0.5, max_total: 3, max_iter: 10, approach: 0.1, frames: 5,
+                stable_px: 0.3, stable_ms: 20000, stable_pause: 800 };
+  let ctrBusy = false, ctrStop = false, ctrMoved = [0, 0];
+  function pxToMm(dxpx, dypx) {          // déplacement machine (mm) qui ramène la buse au centre
+    const { a, b, c, d, d_mm } = st.scale, det = a * d - b * c, px = -dxpx, py = -dypx;
+    return [d_mm * (d * px - b * py) / det, d_mm * (-c * px + a * py) / det];
+  }
+  const respond = m => gcode(`RESPOND MSG="AXISCOPE_CENTRAGE ${m.replace(/"/g, "'")}"`).catch(() => {});
+  async function measureStable(label) {
+    const t0 = Date.now(); let prev = null, last = null, n = 0;
+    for (;;) {
+      if (ctrStop) throw new Error('arrêté par l\'utilisateur');
+      n++;
+      const r = await detectRaw(CTR.frames);
+      if (r.blocked) throw new Error(r.reason);
+      last = r;
+      if (r.ok) {
+        st.det = r; drawOverlay();
+        if (prev && Math.hypot(r.x - prev.x, r.y - prev.y) <= CTR.stable_px) return { r, n, wait: (Date.now() - t0) / 1000 };
+        prev = r;
+      } else prev = null;
+      const el = Date.now() - t0;
+      if (el > CTR.stable_ms) {
+        if (last && last.ok) throw new Error(`buse pas immobile après ${(el / 1000).toFixed(0)} s (la mesure bouge encore de plus de ${CTR.stable_px} px) : vérifier le verrouillage de l'outil`);
+        throw new Error('détection rejetée : ' + ((last && last.reason) || 'buse non trouvée'));
+      }
+      banner(`${label} : attente de stabilisation de la buse (${(el / 1000).toFixed(0)} s)…`);
+      await sleep(CTR.stable_pause);
+    }
+  }
+  async function centerTool() {
+    if (!st.scale) throw new Error("échelle non calibrée (bouton « Calibrer l'échelle »)");
+    let s = await query(); st.status = s; let c = cameraCheck(s);
+    if (c.motors || c.why) throw new Error(c.why);
+    if (!c.ok) {
+      banner('Déplacement vers la caméra…'); await gcode('AXISCOPE_GOTO_CAMERA');
+      s = await query(); st.status = s; c = cameraCheck(s);
+      if (!c.ok) throw new Error(c.why || "la tête n'est pas arrivée au-dessus de la caméra");
+    }
+    const tool = s.ktc_axiscope.active_tool, start = s.toolhead.position.slice(0, 3);
+    let total = [0, 0], first = true;
+    ctrMoved = total;
+    respond(`T${tool} départ X=${start[0].toFixed(3)} Y=${start[1].toFixed(3)}`);
+    for (let it = 1; it <= CTR.max_iter; it++) {
+      if (ctrStop) throw new Error('arrêté par l\'utilisateur');
+      banner(`Centrage T${tool} : mesure ${it}/${CTR.max_iter}…`);
+      const ms = await measureStable(`Centrage T${tool} (mesure ${it})`);
+      const r = ms.r;
+      if (ms.n > 2) respond(`T${tool} buse stabilisée après ${ms.wait.toFixed(1)} s (${ms.n} mesures)`);
+      const err = Math.hypot(r.dx, r.dy);
+      $('#det-px').textContent = `X ${r.dx.toFixed(2)}  Y ${r.dy.toFixed(2)}`;
+      respond(`T${tool} essai ${it} ecart_px=${r.dx.toFixed(2)},${r.dy.toFixed(2)} (${err.toFixed(2)})`);
+      // Fini si l'écart est sous la tolérance ET que la dernière arrivée s'est faite par le côté anti-jeu
+      if (err <= CTR.tol_px && !first) return { tool, start, total, err, it, r };
+      let [mx, my] = pxToMm(r.dx, r.dy);
+      if (Math.hypot(total[0] + mx, total[1] + my) > CTR.max_total)
+        throw new Error(`buse à ${Math.hypot(mx, my).toFixed(2)} mm du centre (> ${CTR.max_total} mm) : aucun déplacement, vérifier la référence caméra / l'offset de l'outil`);
+      mx = Math.max(-CTR.max_step, Math.min(CTR.max_step, mx));
+      my = Math.max(-CTR.max_step, Math.min(CTR.max_step, my));
+      if (Math.hypot(total[0] + mx, total[1] + my) > CTR.max_total)
+        throw new Error(`correction totale > ${CTR.max_total} mm : buse trop loin du centre, vérifier la référence caméra`);
+      banner(`Centrage T${tool} : correction X ${mx >= 0 ? '+' : ''}${mx.toFixed(3)} Y ${my >= 0 ? '+' : ''}${my.toFixed(3)} mm`);
+      await moveRel(mx - CTR.approach, my - CTR.approach);   // recul
+      await moveRel(CTR.approach, CTR.approach);             // arrivée toujours en +X +Y
+      total = [total[0] + mx, total[1] + my]; ctrMoved = total; first = false;
+      await sleep(500);
+    }
+    throw new Error(`pas de convergence en ${CTR.max_iter} essais`);
+  }
+  $('#b-detect').onclick = async () => {
+    if (ctrBusy) { ctrStop = true; return; }
+    if (calBusy || detFlow || toolBusy) return;
+    ctrBusy = true; ctrStop = false; ctrMoved = [0, 0]; $('#b-detect').textContent = 'Arrêter';
+    try {
+      const res = await centerTool();
+      const s = await query(); st.status = s; const p = s.toolhead.position;
+      const m = `T${res.tool} centré en ${res.it} mesures : écart ${res.err.toFixed(2)} px (${Math.hypot(...pxToMm(res.r.dx, res.r.dy)).toFixed(4)} mm), correction appliquée X ${res.total[0] >= 0 ? '+' : ''}${res.total[0].toFixed(3)} Y ${res.total[1] >= 0 ? '+' : ''}${res.total[1].toFixed(3)} mm, position X=${p[0].toFixed(3)} Y=${p[1].toFixed(3)} (non enregistrée)`;
+      logLine(m, 'ok'); respond(m);
+      $('#det-q').textContent = 'centrée (non enregistré)'; $('#det-q').className = 'ok';
+    } catch (e) {
+      const m = 'Centrage : ' + e.message; logLine(m, 'err'); respond(m);
+      // en cas d'échec : retour au point de départ (même approche anti-jeu)
+      if (ctrMoved[0] || ctrMoved[1]) {
+        try {
+          await moveRel(-ctrMoved[0] - CTR.approach, -ctrMoved[1] - CTR.approach); await moveRel(CTR.approach, CTR.approach);
+          logLine('Tête ramenée au point de départ.', 'mut');
+        } catch (e2) { logLine('Retour au point de départ impossible : ' + e2.message, 'err'); }
+      }
+      $('#det-q').textContent = e.message; $('#det-q').className = 'err';
+    } finally {
+      ctrBusy = false; ctrStop = false; $('#b-detect').textContent = 'Détecter'; banner(''); drawOverlay();
+    }
+  };
+
+  // ------------------------------------------------------------------ calibrage complet d'un outil (étape 4)
+  // Bouton Tn : (T0 si sa référence ne date pas de ce G28) -> Tn à la caméra -> centrage auto ->
+  // offset XY -> Tn au sexball -> offset Z -> proposition -> enregistrement si validé.
+  // Toutes les sécurités sont dans le module : moteurs coupés = refus, Z >= 60 avant tout trajet
+  // XY et tout changement d'outil, remontée à 60 après chaque palpage.
+  let toolBusy = false;
+  const say = m => { logLine(m, 'mut'); gcode(`RESPOND MSG="AXISCOPE_OUTIL ${m.replace(/"/g, "'")}"`).catch(() => {}); };
+  async function measureCentered(n) {
+    banner(`T${n} : déplacement vers la caméra (Z60 puis XY)…`);
+    await gcode(`AXISCOPE_GOTO_CAMERA TOOL=${n}`);
+    ctrBusy = true; ctrStop = false; $('#b-detect').textContent = 'Arrêter';
+    let res;
+    try { res = await centerTool(); }
+    finally { ctrBusy = false; ctrStop = false; $('#b-detect').textContent = 'Détecter'; }
+    if (res.tool !== n) throw new Error(`outil actif T${res.tool} au lieu de T${n}`);
+    return res;
+  }
+  async function calibrateTool(n) {
+    if (toolBusy || ctrBusy || calBusy) return;
+    toolBusy = true; [...$('#tool-btns').children].forEach(b => b.disabled = true);
+    try {
+      let s = await query(); st.status = s; let ax = s.ktc_axiscope;
+      if (ax.motors_off && ax.motors_off.length) throw new Error('Moteurs désactivés : faites un G28 vous-même avant le calibrage.');
+      if (!st.scale) throw new Error("échelle caméra non calibrée (bouton « Calibrer l'échelle »)");
+      const ref = ax.reference_tool, sess = ax.session || {};
+      const doRef = n === ref || !(sess.camera && sess.z);
+      if (doRef) {
+        say(n === ref ? `Mesure de la référence T${ref}` : `Référence T${ref} absente ou antérieure au dernier G28 : mesure de T${ref} d'abord`);
+        await measureCentered(ref);
+        await gcode('AXISCOPE_SET_REFERENCE');
+        banner(`T${ref} : mesure Z au sexball (chauffe 150 °C)…`);
+        await gcode(`AXISCOPE_PROBE_Z TOOL=${ref}`);
+        s = await query(); st.status = s; ax = s.ktc_axiscope;
+        if (!ax.session || !ax.session.camera || !ax.session.z) throw new Error(`référence T${ref} non validée par l'imprimante`);
+        say(`Référence T${ref} OK : caméra X${ax.camera[0].toFixed(3)} Y${ax.camera[1].toFixed(3)}, Z sexball ${ax.z_results[String(ref)].trigger.toFixed(4)}`);
+        if (n === ref) { logLine(`Référence T${ref} mesurée. Cliquer ensuite T1, T2… pour calibrer les autres outils.`, 'ok'); return; }
+      }
+      await measureCentered(n);
+      await gcode('AXISCOPE_CAPTURE');
+      banner(`T${n} : mesure Z au sexball (chauffe 150 °C)…`);
+      await gcode(`AXISCOPE_PROBE_Z TOOL=${n}`);
+      s = await query(); st.status = s; ax = s.ktc_axiscope; render(s);
+      const xy = ax.xy_results[String(n)], z = (ax.z_results[String(n)] || {}).offset, old = ax.tool_offsets[String(n)] || [0, 0, 0];
+      if (!xy || z === null || z === undefined) throw new Error('mesure incomplète (XY ou Z manquant)');
+      const sg = v => (v >= 0 ? '+' : '') + v.toFixed(3);
+      const txt = `T${n} — offsets mesurés (par rapport à T${ref}) :\n` +
+        `  X ${xy[0].toFixed(3)}   (actuel ${old[0].toFixed(3)}, écart ${sg(xy[0] - old[0])})\n` +
+        `  Y ${xy[1].toFixed(3)}   (actuel ${old[1].toFixed(3)}, écart ${sg(xy[1] - old[1])})\n` +
+        `  Z ${z.toFixed(3)}   (actuel ${old[2].toFixed(3)}, écart ${sg(z - old[2])})`;
+      say(txt.replace(/\n\s*/g, ' | '));
+      banner('');
+      if (confirm(txt + '\n\nEnregistrer ces offsets ?')) {
+        await gcode(`AXISCOPE_SAVE_XY TOOL=${n}`);
+        await gcode(`AXISCOPE_SAVE_Z TOOL=${n}`);
+        logLine(`T${n} : offsets enregistrés.`, 'ok');
+      } else logLine(`T${n} : offsets NON enregistrés.`, 'mut');
+    } catch (e) {
+      const m = `Calibrage T${n} interrompu : ${e.message}`; logLine(m, 'err');
+      gcode(`RESPOND MSG="AXISCOPE_OUTIL ${m.replace(/"/g, "'")}"`).catch(() => {});
+    } finally {
+      toolBusy = false; banner(''); [...$('#tool-btns').children].forEach(b => b.disabled = false);
+    }
+  }
 
   $('#view').addEventListener('click', async ev => {
     const p = toImage(ev);
-    if (st.calib) { st.calib.marks.push(p); drawOverlay(); if (st.calib.waiter) { const w = st.calib.waiter; st.calib.waiter = null; w(p); } return; }
     if (!st.scale) { logLine('Calibrer l\'échelle d\'abord (bouton à droite sous l\'image).', 'err'); return; }
     // On veut amener le point cliqué (p) au centre : la buse doit bouger de -p en pixels.
     const {a,b,c,d,d_mm} = st.scale, det = a*d - b*c;
@@ -337,7 +631,7 @@
     if (tb.children.length !== ax.tools.length) {
       tb.innerHTML = '';
       for (const t of ax.tools) { const b = document.createElement('button'); b.textContent = 'T' + t; b.dataset.t = t;
-        b.onclick = () => gcode('AXISCOPE_GOTO_CAMERA TOOL=' + t).catch(()=>{}); tb.appendChild(b); }
+        b.onclick = () => calibrateTool(+t); tb.appendChild(b); }
     }
     [...tb.children].forEach(b => b.classList.toggle('on', String(ax.active_tool) === b.dataset.t));
     const isRef = String(ax.active_tool) === String(ax.reference_tool);
@@ -359,7 +653,15 @@
     $('#t-z tbody').innerHTML = h;
   }
   async function poll() {
-    try { render(await query()); } catch(e) { $('#st-conn').textContent = 'hors ligne'; $('#st-conn').className = 'pill err'; }
+    try {
+      const s = await query(); st.status = s;
+      const v = s.save_variables && s.save_variables.variables && s.save_variables.variables.axiscope_px_per_mm;
+      if (Array.isArray(v) && v.length === 4) {
+        const sc = { a: +v[0], b: +v[1], c: +v[2], d: +v[3], d_mm: 1 };
+        if (!st.scale || ['a','b','c','d'].some(k => Math.abs(st.scale[k] / st.scale.d_mm - sc[k]) > 1e-4)) { st.scale = sc; scaleInfo(); }
+      }
+      render(s);
+    } catch(e) { $('#st-conn').textContent = 'hors ligne'; $('#st-conn').className = 'pill err'; }
     pollLog();
   }
 
